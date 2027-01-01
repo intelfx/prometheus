@@ -19,6 +19,7 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -565,6 +566,82 @@ func (*repairReader) Read([]byte) (int, error) {
 func (r *repairReader) Close() error {
 	r.closed = true
 	return nil
+}
+
+func TestHardLinkChunkFiles(t *testing.T) {
+	// makeSrc creates a directory with chunk files and returns it with the expected contents.
+	makeSrc := func(t *testing.T) (string, map[string][]byte) {
+		dir := t.TempDir()
+		hrw := createChunkDiskMapper(t, dir)
+		for i := range 10 {
+			if i == 5 {
+				hrw.CutNewFile()
+			}
+			createChunk(t, i, hrw)
+		}
+		require.NoError(t, hrw.Close())
+
+		files, err := listChunkFiles(dir)
+		require.NoError(t, err)
+		require.Len(t, files, 2)
+		contents := map[string][]byte{}
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			require.NoError(t, err)
+			contents[filepath.Base(f)] = data
+		}
+		return dir, contents
+	}
+
+	requireContents := func(t *testing.T, dir string, expected map[string][]byte) {
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, entries, len(expected))
+		for name, data := range expected {
+			actual, err := os.ReadFile(filepath.Join(dir, name))
+			require.NoError(t, err)
+			require.Equal(t, data, actual)
+		}
+	}
+
+	t.Run("missing source", func(t *testing.T) {
+		dst := filepath.Join(t.TempDir(), "dst")
+		require.NoError(t, HardLinkChunkFiles(filepath.Join(t.TempDir(), "missing"), dst))
+		require.NoDirExists(t, dst)
+	})
+
+	t.Run("same filesystem", func(t *testing.T) {
+		src, contents := makeSrc(t)
+		dst := filepath.Join(t.TempDir(), "dst")
+		require.NoError(t, HardLinkChunkFiles(src, dst))
+		requireContents(t, dst, contents)
+	})
+
+	t.Run("different filesystems", func(t *testing.T) {
+		src, contents := makeSrc(t)
+		root, err := os.MkdirTemp("/dev/shm", "prometheus_test")
+		if err != nil {
+			t.Skipf("no second filesystem available: %s", err)
+		}
+		t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
+		if err := os.Link(filepath.Join(src, "000001"), filepath.Join(root, "probe")); err == nil {
+			t.Skip("the temporary directory and /dev/shm are on the same filesystem")
+		}
+
+		dst := filepath.Join(root, "dst")
+		require.NoError(t, HardLinkChunkFiles(src, dst))
+		requireContents(t, dst, contents)
+		requireContents(t, src, contents)
+	})
+
+	t.Run("existing destination files are not overwritten", func(t *testing.T) {
+		src, contents := makeSrc(t)
+		dst := filepath.Join(t.TempDir(), "dst")
+		require.NoError(t, HardLinkChunkFiles(src, dst))
+		require.ErrorIs(t, HardLinkChunkFiles(src, dst), os.ErrExist)
+		requireContents(t, src, contents)
+		requireContents(t, dst, contents)
+	})
 }
 
 func createChunkDiskMapper(t *testing.T, dir string) *ChunkDiskMapper {

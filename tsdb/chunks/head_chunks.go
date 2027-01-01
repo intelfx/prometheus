@@ -390,6 +390,7 @@ func listChunkFiles(dir string) (map[int]string, error) {
 }
 
 // HardLinkChunkFiles creates hardlinks for chunk files from src to dst.
+// Files that cannot be hardlinked (e.g. if src and dst are on different filesystems) are copied instead.
 // It does nothing if src doesn't exist and ensures dst is created if not.
 func HardLinkChunkFiles(src, dst string) error {
 	_, err := os.Stat(src)
@@ -408,12 +409,38 @@ func HardLinkChunkFiles(src, dst string) error {
 	}
 	for _, filePath := range files {
 		_, fileName := filepath.Split(filePath)
-		err := os.Link(filepath.Join(src, fileName), filepath.Join(dst, fileName))
-		if err != nil {
-			return fmt.Errorf("hardlink a chunk: %w", err)
+		srcFile, dstFile := filepath.Join(src, fileName), filepath.Join(dst, fileName)
+		linkErr := os.Link(srcFile, dstFile)
+		if linkErr == nil {
+			continue
+		}
+		if err := copyChunkFile(srcFile, dstFile); err != nil {
+			return fmt.Errorf("hardlink or copy a chunk: %w", errors.Join(linkErr, err))
 		}
 	}
 	return nil
+}
+
+// copyChunkFile copies src to dst, which must not exist.
+func copyChunkFile(src, dst string) (returnErr error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	// O_EXCL is required because an existing dst may be a hardlink to src, which must not be truncated.
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, out.Close())
+	}()
+
+	// This uses copy_file_range(2) where available, which avoids duplicating the data on filesystems that support it.
+	_, err = io.Copy(out, in)
+	return err
 }
 
 // repairLastChunkFile deletes the last file if it's empty.
